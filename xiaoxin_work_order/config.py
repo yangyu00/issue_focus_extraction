@@ -67,23 +67,23 @@ def _b(name, default):
 
 
 # ================= MySQL：每日 / 批量入库 =================
-# 默认端口 6306；如线上端口不同，设 DB_PORT 覆盖。
+# 默认端口 8306；如线上端口不同，设 DB_PORT 覆盖。
 MYSQL_CONFIG = {
-    "host": _s("DB_HOST", "134.84.22.233"),
-    "port": _i("DB_PORT", 6306),
+    "host": _s("DB_HOST", "134.84.27.39"),
+    "port": _i("DB_PORT", 8306),
     "user": _s("DB_USER", "root"),
-    "password": _s("DB_PASSWORD", "Nttslgkpt*2024"),
+    "password": _s("DB_PASSWORD", "NttXiaoxin*2025"),
     "database": _s("DB_NAME", "ntt_xiaoxin_agent"),
     "charset": "utf8mb4",
 }
 
 # ================= MySQL：QA 生成读取与写库 =================
-# QA 读写与 app 入库不在同一地址，单独保留一份配置。
+# QA 读写与 app 入库使用同一套数据库配置，单独保留字典便于日后独立调整。
 QA_MYSQL_CONFIG = {
-    "host": _s("QA_DB_HOST", "172.21.224.71"),
-    "port": _i("QA_DB_PORT", 6306),
+    "host": _s("QA_DB_HOST", "134.84.27.39"),
+    "port": _i("QA_DB_PORT", 8306),
     "user": _s("QA_DB_USER", "root"),
-    "password": _s("QA_DB_PASSWORD", "Nttslgkpt*2024"),
+    "password": _s("QA_DB_PASSWORD", "NttXiaoxin*2025"),
     "database": _s("QA_DB_NAME", "ntt_xiaoxin_agent"),
     "charset": "utf8mb4",
 }
@@ -100,14 +100,14 @@ GBASE_CONFIG = {
 }
 
 # ================= 后端取数接口 =================
-BACKEND_API_URL = _s("BACKEND_API_URL", "http://134.84.22.233:6308/xxa/queryListByTime")
+BACKEND_API_URL = _s("BACKEND_API_URL", "http://134.84.27.39:8308/xxa/queryListByTime")
 
 # ================= 直连大模型（OpenAI 兼容 /v1/chat/completions） =================
-# 提取与 QA 聚类分别用 LLM_MODEL / QA_LLM_MODEL 配置。
+# 提取与 QA 聚类分别用 LLM_MODEL / QA_LLM_MODEL 配置；两者当前指向同一模型。
 LLM_URL = _s("LLM_URL", "http://134.84.255.13:23471/v1/chat/completions")
-LLM_API_KEY = _s("LLM_API_KEY", "sk-PxwP10Ndr_vJZ-s2sbTE2A")
-LLM_MODEL = _s("LLM_MODEL", "CXY-Qwen3-32B")
-QA_LLM_MODEL = _s("QA_LLM_MODEL", "cxy-deepseek-v3-0324")
+LLM_API_KEY = _s("LLM_API_KEY", "sk-NTnkd4pFITSugJtZNv-P7A")
+LLM_MODEL = _s("LLM_MODEL", "qwen2.5-14b")
+QA_LLM_MODEL = _s("QA_LLM_MODEL", "qwen2.5-14b")
 LLM_TEMPERATURE = _f("LLM_TEMPERATURE", 0.1)
 LLM_TIMEOUT = _i("LLM_TIMEOUT", 120)
 LLM_MAX_RETRIES = _i("LLM_MAX_RETRIES", 3)
