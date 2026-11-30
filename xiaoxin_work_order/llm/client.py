@@ -20,6 +20,8 @@ from xiaoxin_work_order.config import (
     LLM_TEMPERATURE,
     LLM_TIMEOUT,
     LLM_URL,
+    QA_LLM_API_KEY,
+    QA_LLM_MODEL,
 )
 from xiaoxin_work_order.logging_setup import logger
 
@@ -67,10 +69,23 @@ def _content_from_message(message):
     return ""
 
 
-def _request_once(prompt, model, temperature, stream, timeout):
+def _api_key_for(model):
+    """按模型名选用 API Key。
+
+    QA_LLM_API_KEY 是形式上的独立变量，默认与 LLM_API_KEY 同值，因此当前
+    无论落在哪个分支，实际请求头都不变。注意：两个模型名相同时无法靠名字
+    区分用途，此时两条链路都会命中 QA 分支；若日后两个 Key 取值不同，请给
+    QA 换一个不同的模型名，或用 chat(api_key=...) 显式指定。
+    """
+    if model == QA_LLM_MODEL:
+        return QA_LLM_API_KEY
+    return LLM_API_KEY
+
+
+def _request_once(prompt, model, temperature, stream, timeout, api_key):
     headers = {
         "Content-Type": "application/json;charset=utf-8",
-        "Authorization": f"Bearer {LLM_API_KEY}",
+        "Authorization": f"Bearer {api_key}",
     }
     payload = {
         "model": model,
@@ -122,12 +137,14 @@ def _request_once(prompt, model, temperature, stream, timeout):
     return "".join(pieces)
 
 
-def chat(prompt, *, model=None, temperature=None, stream=None, timeout=None, max_retries=None):
+def chat(prompt, *, model=None, temperature=None, stream=None, timeout=None, max_retries=None, api_key=None):
     """发送一条完整提示词（单 user 消息，输入嵌在提示词里），返回清洗后的文本。
 
     所有可选参数统一用 ``is None`` 回退默认值：显式传 0 / False 不会被悄悄吞掉。
+    api_key 显式给出时优先；否则由 _api_key_for(model) 按模型名选用。
     """
     model = LLM_MODEL if model is None else model
+    key = api_key if api_key is not None else _api_key_for(model)
     temperature = LLM_TEMPERATURE if temperature is None else temperature
     stream = LLM_STREAM if stream is None else stream
     timeout = LLM_TIMEOUT if timeout is None else timeout
@@ -136,7 +153,7 @@ def chat(prompt, *, model=None, temperature=None, stream=None, timeout=None, max
     last_exc = None
     for attempt in range(1, max_retries + 1):
         try:
-            content = _request_once(prompt, model, temperature, stream, timeout)
+            content = _request_once(prompt, model, temperature, stream, timeout, key)
             result = strip_think(content).strip()
             if not result:
                 raise ValueError("模型返回空内容")

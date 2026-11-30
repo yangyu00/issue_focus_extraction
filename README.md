@@ -178,12 +178,12 @@ from xiaoxin_work_order.db import (
 | `QA_DB_HOST` / `QA_DB_PORT` / `QA_DB_USER` / `QA_DB_PASSWORD` / `QA_DB_NAME` | QA 读写 MySQL（`QA_MYSQL_CONFIG`） |
 | `GBASE_HOST` / `GBASE_PORT` / `GBASE_USER` / `GBASE_PASSWORD` / `GBASE_DB` | GBase opera 明细查询 |
 | `BACKEND_API_URL` | 后端取数接口 |
-| `LLM_URL` / `LLM_API_KEY` / `LLM_MODEL` / `QA_LLM_MODEL` | 直连模型服务；提取与 QA 聚类分别用两个模型名 |
+| `LLM_URL` / `LLM_API_KEY` / `QA_LLM_API_KEY` / `LLM_MODEL` / `QA_LLM_MODEL` | 直连模型服务；两个模型名共用一个服务地址，`QA_LLM_API_KEY` 未设置时默认取 `LLM_API_KEY` |
 | `LLM_QPS` / `LLM_MAX_RETRIES` / `LLM_TIMEOUT` / `LLM_STREAM` / `LLM_TEMPERATURE` | 限流、重试、超时、流式、采样温度 |
 | `MAX_WORKERS` / `FIELD_WORKERS` / `POST_CALL_SLEEP` / `BATCH_DAY_SLEEP` / `SCHEDULE_TIME` | 并发与节奏 |
 | `RETRY_INTERVAL_HOURS` / `STABILITY_RECHECK_MINUTES` / `RETRY_WINDOW_END` / `MAX_RETRY_ATTEMPTS` / `SCHEDULER_POLL_SECONDS` | 每日批次的就绪探测与当日重试 |
 
-取值来源与缺失行为：`DB_*` / `QA_DB_*` / `GBASE_*` 的地址、账号、口令由数据库管理员提供（责任人占位）；`BACKEND_API_URL` 由后端取数接口提供方提供（责任人占位）；`LLM_URL` / `LLM_API_KEY` / `LLM_MODEL` / `QA_LLM_MODEL` 由模型服务提供方提供（责任人占位）；获取渠道占位：<由对应责任人在部署交付时经 `.env` 或显式环境变量下发>。未在 `.env` 或环境变量中给出的键，回落到 `xiaoxin_work_order/config.py` 的同名内置默认值；`LLM_STREAM` 取值 `1` / `true` / `yes` / `on` 时启用流式，其余值按非流式处理。
+取值来源与缺失行为：`DB_*` / `QA_DB_*` / `GBASE_*` 的地址、账号、口令由数据库管理员提供（责任人占位）；`BACKEND_API_URL` 由后端取数接口提供方提供（责任人占位）；`LLM_URL` / `LLM_API_KEY` / `QA_LLM_API_KEY` / `LLM_MODEL` / `QA_LLM_MODEL` 由模型服务提供方提供（责任人占位）；`QA_LLM_API_KEY` 为 `LLM_API_KEY` 的冗余别名，未单独下发时自动跟随；获取渠道占位：<由对应责任人在部署交付时经 `.env` 或显式环境变量下发>。未在 `.env` 或环境变量中给出的键，回落到 `xiaoxin_work_order/config.py` 的同名内置默认值；`LLM_STREAM` 取值 `1` / `true` / `yes` / `on` 时启用流式，其余值按非流式处理。
 
 运行参数内置默认值（`xiaoxin_work_order/config.py`）：`LLM_TEMPERATURE=0.1`、`LLM_TIMEOUT=120`、`LLM_MAX_RETRIES=3`、`LLM_QPS=2.0`、`LLM_STREAM=false`、`MAX_WORKERS=1`、`FIELD_WORKERS=6`、`POST_CALL_SLEEP=5`、`BATCH_DAY_SLEEP=2`、`SCHEDULE_TIME=01:00`、`RETRY_INTERVAL_HOURS=1`、`STABILITY_RECHECK_MINUTES=10`、`RETRY_WINDOW_END=23:00`、`MAX_RETRY_ATTEMPTS=24`、`SCHEDULER_POLL_SECONDS=60`；非凭据类键未在 `.env` 或环境变量中给出时回落到上述默认值。
 

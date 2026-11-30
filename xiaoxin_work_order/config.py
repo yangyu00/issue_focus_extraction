@@ -106,6 +106,9 @@ BACKEND_API_URL = _s("BACKEND_API_URL", "http://134.84.27.39:8308/xxa/queryListB
 # 提取与 QA 聚类分别用 LLM_MODEL / QA_LLM_MODEL 配置；两者当前指向同一模型。
 LLM_URL = _s("LLM_URL", "http://134.84.255.13:23471/v1/chat/completions")
 LLM_API_KEY = _s("LLM_API_KEY", "sk-NTnkd4pFITSugJtZNv-P7A")
+# QA 聚类单独保留一个 Key 变量；未显式配置时默认跟随 LLM_API_KEY（冗余别名）。
+# 两个模型共用同一服务地址 LLM_URL，客户端按模型名选用对应 Key。
+QA_LLM_API_KEY = _s("QA_LLM_API_KEY", LLM_API_KEY)
 LLM_MODEL = _s("LLM_MODEL", "qwen2.5-14b")
 QA_LLM_MODEL = _s("QA_LLM_MODEL", "qwen2.5-14b")
 LLM_TEMPERATURE = _f("LLM_TEMPERATURE", 0.1)
