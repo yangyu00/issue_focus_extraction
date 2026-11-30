@@ -11,6 +11,9 @@ run.sh 使用说明
   docker restart 容器即生效，不用重新 build 镜像。详见下方「挂载与配置」。
 ★ 非 root 运行：容器以宿主机当前用户的 uid/gid 启动，写出的日志/Excel
   属主就是你本人，不用 sudo 就能改删。详见下方「非 root 与文件属主」。
+★ seccomp：常驻与一次性任务两处 docker run 均带
+  --security-opt seccomp=unconfined，用于宿主环境需要关闭 seccomp 过滤的场景。
+  这会放宽容器与内核之间的系统调用隔离，生产环境启用前请评估风险。
 
 前置条件
 --------

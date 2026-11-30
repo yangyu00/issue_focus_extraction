@@ -76,6 +76,7 @@ if [ "$#" -eq 0 ]; then
   exec docker run -dit \
     --name "$NAME" \
     --restart unless-stopped \
+    --security-opt seccomp=unconfined \
     "${MOUNT[@]}" \
     "${RUN_AS[@]}" \
     "$IMAGE"
@@ -84,6 +85,7 @@ fi
 # 带参数：一次性容器执行指定命令（批量补跑 / QA 生成 / 自检），退出后自动删除。
 # 同样挂载整个项目、同样非 root，保证手动任务与常驻服务用的是同一份代码/配置/属主。
 exec docker run --rm \
+  --security-opt seccomp=unconfined \
   "${MOUNT[@]}" \
   "${RUN_AS[@]}" \
   "$IMAGE" "$@"

@@ -131,7 +131,7 @@ from xiaoxin_work_order.db import (
 ## 五、运行与数据契约
 
 - CLI 参数与默认值、`schedule` 每日 `01:00` **登记**批次（启动时也可登记一次）、就绪探测与当日重试状态机（见下）；
-- `Dockerfile` 的 `CMD` 与 `USER 1000:1000`、`run.sh` 的 `docker run` 参数（**整目录挂载 `-v <项目根>:/app`** / `--user <宿主机uid>:<gid>` / `--restart unless-stopped`；刻意不用 `--env-file`，见「八、部署与自检」）；启动前自检 `logs` / `data` 可写且无旧 root 属主文件；
+- `Dockerfile` 的 `CMD` 与 `USER 1000:1000`、`run.sh` 的 `docker run` 参数（**整目录挂载 `-v <项目根>:/app`** / `--user <宿主机uid>:<gid>` / `--restart unless-stopped` / `--security-opt seccomp=unconfined`；刻意不用 `--env-file`，见「八、部署与自检」）；启动前自检 `logs` / `data` 可写且无旧 root 属主文件；
 - 环境变量优先级：显式 `export` > `.env` > `config.py` 内置默认值；`config.py` 每次进程启动读 `/app/.env`，因此改配置后 `docker restart` 即生效；日志文件名与轮转；
 - 日志契约：`logs/INFO` / `logs/ERROR` 下按天 `00:00` 轮转、保留 180 天、`compression=None`；文件名前缀 `xiaoxin_work_order-info` / `xiaoxin_work_order-error` / `generate_qa_knowledge-info` / `generate_qa_knowledge-error`（见 `xiaoxin_work_order/config.py` / `xiaoxin_work_order/logging_setup.py`）。`setup_logging()` 只在各 CLI 入口的 `main()` 调用一次，同时挂一个 stderr sink；业务事件统一走 `logger`（文件 + 屏幕），不再 `print` 与 `logger` 双发，`print` 只留给交互式横幅与自检报告；日志目录也在此时创建，import 不产生副作用。
 - 后端接口：`GET` `BACKEND_API_URL`，查询参数 `startTime` / `endTime`（`YYYY-MM-DD HH:MM:SS`），`timeout=60`；响应需 `code==200 && success`，`result` 为工单列表，字段按 `taskOid / lastTime / taskTitle / fldFaultcontent / fldColumn2 / fldColumn4` 读取；返回非 JSON、业务码不符、网络异常或 `result` 为空时统一返回空 DataFrame（见 `xiaoxin_work_order/api/backend.py`）；
@@ -218,7 +218,7 @@ docker logs -f xiaoxin_work_order_qa     # 查看日志
 
 [`run.sh`](run.sh) 把 `docker run` 的整目录挂载、容器名与重启策略固化下来；不带参数启动常驻服务，带参数时用一次性容器执行指定命令（用完即删）。完整用法见 [`how_to_run.txt`](how_to_run.txt)，常见的一次性任务：
 
-[`run.sh`](run.sh) 固化取值：镜像 `xiaoxin_work_order:v1`（`IMAGE` 覆盖）、常驻容器名 `xiaoxin_work_order_qa`（`NAME` 覆盖）、`-v <项目根>:/app`、`--user "$(id -u):$(id -g)"`（`RUN_UID` / `RUN_GID` 可覆盖）、`-e HOME=/tmp`、`--restart unless-stopped`；不带参数常驻，带参数以 `--rm` 一次性执行（同样挂载整个项目、同样非 root）；缺 `.env`、镜像不存在、目录不可写或残留 root 属主文件时报错退出。
+[`run.sh`](run.sh) 固化取值：镜像 `xiaoxin_work_order:v1`（`IMAGE` 覆盖）、常驻容器名 `xiaoxin_work_order_qa`（`NAME` 覆盖）、`-v <项目根>:/app`、`--user "$(id -u):$(id -g)"`（`RUN_UID` / `RUN_GID` 可覆盖）、`-e HOME=/tmp`、`--restart unless-stopped`、`--security-opt seccomp=unconfined`；不带参数常驻，带参数以 `--rm` 一次性执行（同样挂载整个项目、同样非 root、同样 seccomp 设置）；缺 `.env`、镜像不存在、目录不可写或残留 root 属主文件时报错退出。
 
 ### 整目录挂载：改配置后 restart 即可
 
