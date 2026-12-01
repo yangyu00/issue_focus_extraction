@@ -1,8 +1,74 @@
 # issue_focus_extraction
 
-工单解析入库 + QA 知识生成。
+**小信工单摘要提取**：把报障工单里散落的自由文本，经大模型整理成结构化「焦点问题」记录，再聚类成可检索的标准问答知识，供运营分析与问答系统复用。
 
 > 想理解业务数据怎么存、怎么读，先看 [`xiaoxin_work_order/db/README.md`](xiaoxin_work_order/db/README.md)：里面有表字典、字段对照和完整的读写内容示例。
+
+---
+
+## 零、这个项目到底要解决什么问题
+
+### 0.1 一句话目的
+
+把运营商报障工单中散落在「标题 / 报障内容 / 分公司处理意见 / 厂商处理意见」里的非结构化文本，用大模型统一提取成 8 个结构化字段并入库（供焦点问题、投诉词云、问答检索使用）；再把其中「无厂商处理意见」的工单聚类成**面向向量检索 / RAG 的标准问答对**，写入全省知识库表 `xxa_city_qa_knowledge`。
+
+换句话说：这个仓库不处理工单本身，它是**「工单 → 结构化数据 → 可复用知识」的离线 / 定时数据加工管道**，是「小信智能体」的知识生产与入库侧。
+
+### 0.2 背景与痛点
+
+- **工单是给人看的自由文本**：一条工单只有标题、报障内容、分公司处理意见、厂商处理意见（见 `issue_pipeline.build_labeled_input()`），没有统一的业务分类、故障现象、原因、处理动作字段，没法直接做统计、词云或检索。
+- **处理经验沉在历史工单里**：同一类故障写法各异，业务员遇到新问题难以复用过去的解决办法。
+- **上游数据会迟到、会补写**：「昨天的数据还没准备好」或「按日期查只拿到不完整快照」都会把半份数据写进库，因此每日批次要先做就绪探测，确认数据不再增长才入库（见第五节）。
+- **模型服务按 token 限流**：一条工单的 8 字段提取要发 8 次请求，QA 聚类单次输入又很大，需要两条链路共用一个 TPM 滑动窗口控速（见第六节）。
+
+### 0.3 两条业务链路
+
+| | 链路 A：工单解析入库 | 链路 B：QA 知识生成 |
+| --- | --- | --- |
+| 入口 | `python -m xiaoxin_work_order.cli.app`（默认每日 01:00，也支持批量补跑 / 指定单日） | `python -m xiaoxin_work_order.cli.generate_qa --start ... --end ...` |
+| 输入 | 后端取数接口按日期返回的工单 | `xxa_bomc_qa_non_vendor`（链路 A 中「无厂商处理意见」的那部分） |
+| 处理 | 9 段提示词 + 25 条 `MAPPING` 分类链，提取 8 字段 | 过滤 → 按 `symptom` 分组 → 按 token 切批 → 模型聚类 |
+| 产出 | 4 张 app 业务表 | `xxa_city_qa_knowledge` + `data/qa_*.xlsx` + `data/gbase_*.xlsx` |
+| 给谁用 | 焦点问题记录、投诉词云、有厂商处理意见的全量问答检索 | 知识管理平台 / 向量检索 / RAG 问答 |
+
+**链路 A 的 8 字段**（唯一定义见 `xiaoxin_work_order/fields.py`）：`device` 设备、`business` 业务、`subclass` 二级分类、`symptom` 故障现象、`symptom_detail` 故障详情、`cause` 故障原因、`branch_actions` 分公司操作、`vendor_actions` 厂商操作；另附 `create_time` 入库时间、`response_time` 模型耗时(ms)、`error_msg` 失败原因。分类按「业务 → `MAPPING` → 二级分类 → `MAPPING` → 故障现象」串行约束，其余 6 个字段并发调用；`MAPPING` 覆盖宽带业务、业务受理与查询、缴费与账单、集团与家庭业务、云与智能等预定义类别。
+
+**分流规则**：`fldColumn4`（厂商处理意见）有实质内容 → 写 `xxa_issues_records`（焦点问题，`key_issues=symptom`）、`xxa_complaint_word_cloud`（词云，`key_word=symptom`）、`xxa_bomc_qa_records`（全量解析结果）；无实质内容 → 只写 `xxa_bomc_qa_non_vendor`，并把 `vendor_actions` 置空，作为链路 B 的唯一输入。
+
+**链路 B 产出什么**：按 `prompts/qa_cluster.txt` 的要求，只有「解决措施一致」的工单才聚成一类（例如「宽带不通」但一个是光猫断电插电、一个是光缆被挖断需熔接，必须拆成两个问答）；生成的 `standard_question` / `standard_answer` 要去掉人名、手机号、IP、工单号等一次性信息，答案可直接作为业务员话术。写库时固定填 `knowledge_source=工单提取`、`work_id=system`、`name=知识管理平台`、`city=999`、`city_text=全省`，并用 `task_oids` 记录来源工单。GBase `opera.xiaoxin` 的工单原文只用于导出明细核对，**不进入模型输入**。
+
+### 0.4 一条工单走完全程（示意）
+
+以下数据取自 `xiaoxin_work_order/db/README.md` 的虚构示例，用来说明「目的」而非真实记录：
+
+| 阶段 | 内容 |
+| --- | --- |
+| ① 上游工单 | 标题「宽带无法上网」；报障内容「光猫亮红灯，家里宽带连不上」；分公司处理意见「已上门重启光猫并插电，业务恢复」 |
+| ② 链路 A 提取 | `business=宽带业务`、`device=光猫`、`subclass=宽带办理与维护`、`symptom=宽带无法使用`、`symptom_detail=光猫亮红灯`、`cause=光猫断电`、`branch_actions=[{"operation":"插电","result":"已恢复","suggestion":"无"}]` |
+| ③ 链路 A 入库 | 焦点问题表记下「宽带无法使用」，词云表记下同一关键词，全量结果进 `xxa_bomc_qa_records`；若这条没有厂商处理意见，则进 `xxa_bomc_qa_non_vendor` |
+| ④ 链路 B 聚类 | 与同现象、同解决措施的其他工单合并，生成标准问答 |
+| ⑤ 最终知识 | `question=宽带无法上网且光猫亮红灯如何处理`；`answer=【问题原因】光猫断电。【解决方案】重新插电并重启光猫…`；`city_text=全省`；`task_oids=1024,1025` |
+
+到这一步，原本一条只能人工阅读的报障文本，变成了既能做统计分析、又能被问答系统直接检索复用的知识。
+
+### 0.5 输入、产出与边界
+
+| 类别 | 内容 |
+| --- | --- |
+| 只读输入 | 后端取数接口（`startTime` / `endTime`）、GBase `opera.xiaoxin` 工单原始明细 |
+| 配置来源 | `.env` / 同名环境变量（见 `xiaoxin_work_order/config.py`、`.env.example`） |
+| 依赖服务 | OpenAI 兼容模型服务（8 字段提取与 QA 聚类共用地址，按 TPM 滑动窗口控速）、app MySQL、QA MySQL、GBase |
+| 写入产出 | `xxa_issues_records`、`xxa_complaint_word_cloud`、`xxa_bomc_qa_records`、`xxa_bomc_qa_non_vendor`、`xxa_city_qa_knowledge`；`data/*.xlsx`；`logs/INFO`、`logs/ERROR` |
+| 下游消费方 | 焦点问题 / 投诉词云等运营分析；知识管理平台的向量检索 / RAG 问答 |
+
+**它不是什么**（避免误读）：
+
+- 不是工单系统，不接收、不流转、不回复工单；只按日期读取上游已有工单。
+- 不建表、不改表结构（表由 DBA 预建），不提供 HTTP 服务；常驻进程只是调度循环，不监听端口。
+- 不训练模型，也不维护前端；提示词与分类映射以 `prompts/*.txt`、`xiaoxin_work_order/llm/mappings.py` 纯文本维护。
+- 不是实时链路：默认每天 01:00 登记「昨天」的批次，等上游数据稳定后才跑；当天放弃的日期需手动 `--mode batch` 补跑。
+
+技术契约（CLI 参数、配置、TPM 控速、就绪探测、表字段、部署方式）见下文第一至九节；表字典与完整读写示例见 [`xiaoxin_work_order/db/README.md`](xiaoxin_work_order/db/README.md)。
 
 ---
 
@@ -38,7 +104,7 @@ python tests/check_prompts.py                                  # 提示词/映�
 issue_focus_extraction/
 ├── run.sh                     # docker run 启动脚本（整目录挂 /app，常驻服务 / 一次性任务）
 ├── how_to_run.txt             # run.sh 的使用方法（含 restart 生效流程）
-├── README.md                  # 本文件：项目级说明
+├── README.md                  # 本文件：项目目的（第零节）+ 项目级说明
 ├── .env / .env.example        # 本地配置 / 脱敏配置模板
 ├── .gitignore / .dockerignore
 ├── Dockerfile                 # CMD → xiaoxin_work_order.cli.app
