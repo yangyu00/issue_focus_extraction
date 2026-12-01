@@ -23,6 +23,7 @@ python -m xiaoxin_work_order.cli.generate_qa --start ... --end ... --qa-excel   
 python -m xiaoxin_work_order.cli.generate_qa --enrich-excel ./data/包月费问题.xlsx     # 反查 GBase 明细
 python -m xiaoxin_work_order.cli.verify_env                                          # 上线前只读自检
 python tests/smoke_test.py                                     # 离线回归
+python tests/test_tpm_limiter.py                               # TPM 限流（离线）
 python tests/test_daily_retry.py                               # 就绪探测 / 当日重试（离线）
 python tests/check_prompts.py                                  # 提示词/映射基线
 ```
@@ -51,6 +52,7 @@ issue_focus_extraction/
 │   ├── source_snapshot.json   # 提示词/映射基线
 │   ├── check_prompts.py       # 基线比对 + FIELDS 清单校验（零依赖）
 │   ├── smoke_test.py          # 伪造模型服务的离线回归
+│   ├── test_tpm_limiter.py    # TPM 滑动窗口限流（注入时钟，离线）
 │   └── test_daily_retry.py    # 就绪探测 / 当日重试状态机（全注入，离线）
 ├── logs/  data/               # 运行产物（已 ignore）
 └── xiaoxin_work_order/                   # 业务包
@@ -137,10 +139,10 @@ from xiaoxin_work_order.db import (
 - 后端接口：`GET` `BACKEND_API_URL`，查询参数 `startTime` / `endTime`（`YYYY-MM-DD HH:MM:SS`），`timeout=60`；响应需 `code==200 && success`，`result` 为工单列表，字段按 `taskOid / lastTime / taskTitle / fldFaultcontent / fldColumn2 / fldColumn4` 读取；返回非 JSON、业务码不符、网络异常或 `result` 为空时统一返回空 DataFrame（见 `xiaoxin_work_order/api/backend.py`）；
 - 8 字段输出顺序与清洗规则、映射链、`/no_think` 后缀、25 条 `MAPPING` 与 9 段提示词；
 - 4 张表的表名/列名、`key_issues` 与 `key_word` 均取 `symptom`、按 `fldColumn4` 分流、写前按 `task_oid` 删旧；
-- QA 过滤规则（保留 `symptom_detail != "其他"`、剔除 `branch_actions` 等于具名常量 `EMPTY_BRANCH_ACTIONS` 的记录，即模型「全无」输出）、`CHUNK_SIZE=400`、按 `symptom` 分组、Excel 文件名格式；
+- QA 过滤规则（保留 `symptom_detail != "其他"`、剔除 `branch_actions` 等于具名常量 `EMPTY_BRANCH_ACTIONS` 的记录，即模型「全无」输出）、按 `QA_MAX_INPUT_TOKENS`（默认 20000 tokens）切批且每批最多 `QA_CHUNK_MAX_ROWS=400` 行、按 `symptom` 分组、Excel 文件名格式；
 - QA 表列顺序 `question, answer, knowledge_source, work_id, name, city, city_text, task_oids` 与固定值；
 - `--enrich-excel <XLSX>` 输入契约（辅助命令已拆到 `cli/qa_excel.py`，属外部依赖）：输入 Excel 必须含 `matched_issue_ids` 列；获取渠道占位：由 `--qa-excel` 导出的 `data/qa_<起>_<止>.xlsx` 提供，责任人占位：QA 结果提供方；文件不存在或缺该列时记 ERROR 日志并终止，输出 `<输入名>_gbase_result.xlsx`。
-- 并发与节奏参数（`MAX_WORKERS` / `FIELD_WORKERS` / `LLM_QPS` / `*_SLEEP`）、就绪探测参数（`RETRY_*` / `STABILITY_RECHECK_MINUTES` / `SCHEDULER_POLL_SECONDS`）。
+- 并发与节奏参数（`MAX_WORKERS` / `FIELD_WORKERS` / `LLM_TPM` / `LLM_QPS` / `*_SLEEP`）、就绪探测参数（`RETRY_*` / `STABILITY_RECHECK_MINUTES` / `SCHEDULER_POLL_SECONDS`）。
 - 模型输入与聚类输入契约：`build_labeled_input()` 按「标题 / 描述 / 分公司处理意见 / 厂商处理意见」四个标签拼接，分别取 `taskTitle` / `fldFaultcontent` / `fldColumn2` / `fldColumn4`，空值经 `to_text()` 归一为「无」；`device` 另经 `common.dedup_device_value()` 去除整串翻倍，`branch_actions` / `vendor_actions` 经 `_actions_to_str()` 规整为 JSON 数组字符串；QA 聚类每批输入行格式为 `task_oid: symptom :: symptom_detail :: cause :: formatted_actions`，其中 `formatted_actions` 由 `convert_actions()` 把 JSON 数组摊平成「操作 :: 结果 :: 建议」（见 `issue_pipeline.py` / `qa_pipeline.py` / `common.py`）；
 
 ### 每日调度：就绪探测与当日重试
@@ -179,13 +181,28 @@ from xiaoxin_work_order.db import (
 | `GBASE_HOST` / `GBASE_PORT` / `GBASE_USER` / `GBASE_PASSWORD` / `GBASE_DB` | GBase opera 明细查询 |
 | `BACKEND_API_URL` | 后端取数接口 |
 | `LLM_URL` / `LLM_API_KEY` / `QA_LLM_API_KEY` / `LLM_MODEL` / `QA_LLM_MODEL` | 直连模型服务；两个模型名共用一个服务地址，`QA_LLM_API_KEY` 未设置时默认取 `LLM_API_KEY` |
-| `LLM_QPS` / `LLM_MAX_RETRIES` / `LLM_TIMEOUT` / `LLM_STREAM` / `LLM_TEMPERATURE` | 限流、重试、超时、流式、采样温度 |
+| `LLM_TPM` / `LLM_TPM_SAFETY` / `LLM_TPM_WINDOW` / `LLM_INPUT_TOKENS_PER_CHAR` / `LLM_OUTPUT_TOKEN_RESERVE` | 按 token 的滑动窗口限流（服务端 TPM 上限、安全系数、窗口、估算系数、输出预留） |
+| `LLM_QPS` / `LLM_MAX_RETRIES` / `LLM_TIMEOUT` / `LLM_STREAM` / `LLM_TEMPERATURE` | 请求数辅助上限、重试、超时、流式、采样温度 |
+| `QA_MAX_INPUT_TOKENS` / `QA_OUTPUT_TOKEN_RESERVE` / `QA_CHUNK_MAX_ROWS` | QA 聚类按 token 切批的输入预算、输出预留、行数兜底 |
 | `MAX_WORKERS` / `FIELD_WORKERS` / `POST_CALL_SLEEP` / `BATCH_DAY_SLEEP` / `SCHEDULE_TIME` | 并发与节奏 |
 | `RETRY_INTERVAL_HOURS` / `STABILITY_RECHECK_MINUTES` / `RETRY_WINDOW_END` / `MAX_RETRY_ATTEMPTS` / `SCHEDULER_POLL_SECONDS` | 每日批次的就绪探测与当日重试 |
 
 取值来源与缺失行为：`DB_*` / `QA_DB_*` / `GBASE_*` 的地址、账号、口令由数据库管理员提供（责任人占位）；`BACKEND_API_URL` 由后端取数接口提供方提供（责任人占位）；`LLM_URL` / `LLM_API_KEY` / `QA_LLM_API_KEY` / `LLM_MODEL` / `QA_LLM_MODEL` 由模型服务提供方提供（责任人占位）；`QA_LLM_API_KEY` 为 `LLM_API_KEY` 的冗余别名，未单独下发时自动跟随；获取渠道占位：<由对应责任人在部署交付时经 `.env` 或显式环境变量下发>。未在 `.env` 或环境变量中给出的键，回落到 `xiaoxin_work_order/config.py` 的同名内置默认值；`LLM_STREAM` 取值 `1` / `true` / `yes` / `on` 时启用流式，其余值按非流式处理。
 
-运行参数内置默认值（`xiaoxin_work_order/config.py`）：`LLM_TEMPERATURE=0.1`、`LLM_TIMEOUT=120`、`LLM_MAX_RETRIES=3`、`LLM_QPS=2.0`、`LLM_STREAM=false`、`MAX_WORKERS=1`、`FIELD_WORKERS=6`、`POST_CALL_SLEEP=5`、`BATCH_DAY_SLEEP=2`、`SCHEDULE_TIME=01:00`、`RETRY_INTERVAL_HOURS=1`、`STABILITY_RECHECK_MINUTES=10`、`RETRY_WINDOW_END=23:00`、`MAX_RETRY_ATTEMPTS=24`、`SCHEDULER_POLL_SECONDS=60`；非凭据类键未在 `.env` 或环境变量中给出时回落到上述默认值。
+运行参数内置默认值（`xiaoxin_work_order/config.py`）：`LLM_TEMPERATURE=0.1`、`LLM_TIMEOUT=120`、`LLM_MAX_RETRIES=3`、`LLM_TPM=100000`、`LLM_TPM_SAFETY=0.9`、`LLM_TPM_WINDOW=60`、`LLM_INPUT_TOKENS_PER_CHAR=1.0`、`LLM_OUTPUT_TOKEN_RESERVE=1024`、`LLM_QPS=0.8`、`LLM_STREAM=false`、`QA_MAX_INPUT_TOKENS=20000`、`QA_OUTPUT_TOKEN_RESERVE=4096`、`QA_CHUNK_MAX_ROWS=400`、`MAX_WORKERS=1`、`FIELD_WORKERS=6`、`POST_CALL_SLEEP=0`、`BATCH_DAY_SLEEP=2`、`SCHEDULE_TIME=01:00`、`RETRY_INTERVAL_HOURS=1`、`STABILITY_RECHECK_MINUTES=10`、`RETRY_WINDOW_END=23:00`、`MAX_RETRY_ATTEMPTS=24`、`SCHEDULER_POLL_SECONDS=60`；非凭据类键未在 `.env` 或环境变量中给出时回落到上述默认值。
+
+### 模型调用频率：按 TPM 控速
+
+模型服务的限制是 **每分钟 token 数（TPM=100000）**，不是请求数。原来的 `LLM_QPS=2.0` + `POST_CALL_SLEEP=5` 只管「多少次请求」，8 字段提取每条工单要发 8 次请求，2 QPS 下理论峰值 120 次/分钟 × 平均 1654 tokens ≈ 198k tokens/分钟，**是配额的 2.2 倍**；QA 聚类原先按 400 行硬切，单次输入约 3.8 万字 ≈ 38k tokens，一次就吃掉近半个配额。
+
+现在两条链路共用一个全局 60s 滑动窗口，每次请求先按「输入估算 + 输出预留」占额度，额度不足自动排队等到最早一笔过期；响应带 `usage` 时按实际 `total_tokens` 校正。取 90% 安全系数后有效配额为 **90000 tokens/分钟**：
+
+| 链路 | 单次请求预算 | 允许频率 | 折算 |
+| --- | --- | --- | --- |
+| 8 字段提取（8 次/工单） | 模板 172~551 字 + 工单文本 + 1024 输出预留：平均 ≈1650、最坏 ≈1850 tokens | 按最坏值 **48 次/分钟 = 0.8 QPS**（平均口径可到 ≈54 次/分钟，由窗口自动利用余量） | ≈ **6 条工单/分钟**（平均 6.8） |
+| QA 聚类（按 token 切批） | 模板 ≈1500 + 数据 ≤20000 + 4096 输出预留 ≈ 20k tokens/批 | ≈ **4 批/分钟** | 400 行（约 3.8 万字）拆 3 批，单组一分钟内可跑完 |
+
+`LLM_QPS=0.8` 只是瞬时并发脉冲的辅助上限，`POST_CALL_SLEEP=0` 表示固定停顿不再控速，节奏完全由 token 窗口决定；失败重试同样占用额度，不会因重试打爆配额。若模型服务把输入/输出分开计费、或多个实例共享同一配额，把 `LLM_TPM` 设为实际可用值或调低 `LLM_TPM_SAFETY` 即可，无需改代码。
 
 运行前需可达：后端取数接口、app MySQL、QA MySQL、GBase、模型服务。常驻进程只有 `xiaoxin_work_order.cli.app`；`xiaoxin_work_order.cli.generate_qa` / `xiaoxin_work_order.cli.verify_env` / `tests/*` 为一次性任务。
 
@@ -201,7 +218,7 @@ from xiaoxin_work_order.db import (
 
 后端接口返回空结果时该日期批次直接跳过、不写库；响应缺少 `taskOid` / `fldColumn4` 时记 ERROR 日志并跳过，不写库（见 `xiaoxin_work_order/pipelines/issue_pipeline.py`）。
 
-**QA 生成**：读 `xxa_bomc_qa_non_vendor` → 过滤 → 按 `symptom` 分组、每 400 条一批 → 查 GBase 明细另存 `data/gbase_<起>_<止>.xlsx`（不进入模型输入）→ 模型聚类 → 统一写 `xxa_city_qa_knowledge`。详细字段示例见 `xiaoxin_work_order/db/README.md`。
+**QA 生成**：读 `xxa_bomc_qa_non_vendor` → 过滤 → 按 `symptom` 分组、按 `QA_MAX_INPUT_TOKENS`（默认 20000 tokens，最多 400 行）切批 → 查 GBase 明细另存 `data/gbase_<起>_<止>.xlsx`（不进入模型输入）→ 模型聚类 → 统一写 `xxa_city_qa_knowledge`。详细字段示例见 `xiaoxin_work_order/db/README.md`。
 
 ---
 
@@ -269,6 +286,7 @@ python -m xiaoxin_work_order.cli.verify_env                          # 5 项全�
 python -m xiaoxin_work_order.cli.verify_env --skip-model --skip-api  # 只查 3 个数据库
 python -m xiaoxin_work_order.cli.app --mode daily                    # 只跑昨天一次
 python tests/smoke_test.py                                # 非流式 / --stream 流式
+python tests/test_tpm_limiter.py                          # TPM 滑动窗口（离线，4 例）
 python tests/test_daily_retry.py                          # 就绪探测 / 当日重试（离线，8 例）
 python tests/check_prompts.py                             # 输出「全部一致：9 段提示词 + 25 条映射」
 ```

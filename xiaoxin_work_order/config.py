@@ -114,15 +114,34 @@ QA_LLM_MODEL = _s("QA_LLM_MODEL", "qwen2.5-14b")
 LLM_TEMPERATURE = _f("LLM_TEMPERATURE", 0.1)
 LLM_TIMEOUT = _i("LLM_TIMEOUT", 120)
 LLM_MAX_RETRIES = _i("LLM_MAX_RETRIES", 3)
-LLM_QPS = _f("LLM_QPS", 2.0)          # 全局限流：每秒最多发起多少次请求
+# 请求数辅助上限：TPM=100000、单次提取约 1850 tokens → 90000/1850 ≈ 48 次/分钟 ≈ 0.8 次/秒。
+# 真正的控速由 llm/client.py 的 token 滑动窗口负责，这里只兜住瞬时并发脉冲。
+LLM_QPS = _f("LLM_QPS", 0.8)
 LLM_STREAM = _b("LLM_STREAM", False)  # 默认非流式；设 LLM_STREAM=true 可走 SSE
+
+# ---- TPM 限流：模型服务按「每分钟 token 数」限流，不是按请求数 ----
+# 两条链路（8 字段提取 / QA 聚类）共用同一个服务地址，因此在客户端共用一个全局窗口。
+LLM_TPM = _i("LLM_TPM", 100000)                              # 服务端 TPM 上限（输入 + 输出合计）
+LLM_TPM_SAFETY = _f("LLM_TPM_SAFETY", 0.9)                   # 留 10% buffer 给估算误差与重试 → 有效 90000/分钟
+LLM_TPM_WINDOW = _f("LLM_TPM_WINDOW", 60.0)                  # 滑动窗口长度（秒）
+LLM_INPUT_TOKENS_PER_CHAR = _f("LLM_INPUT_TOKENS_PER_CHAR", 1.0)  # 字符→token 保守系数，1 字 ≥ 1 token，只高估不低估
+LLM_OUTPUT_TOKEN_RESERVE = _i("LLM_OUTPUT_TOKEN_RESERVE", 1024)    # 单次请求预留的输出 token
 
 # ================= 运行参数 =================
 MAX_WORKERS = _i("MAX_WORKERS", 1)              # 工单级并发（工作流内部另有字段级并发）
 FIELD_WORKERS = _i("FIELD_WORKERS", 6)          # 单条工单 8 字段提取时的字段级并发
-POST_CALL_SLEEP = _f("POST_CALL_SLEEP", 5)      # 每条模型调用后的固定停顿
+# 固定停顿不再承担控速职责：改由 llm/client.py 的 TPM 滑动窗口按实际 token 量动态排队。
+# 保留变量是为了不破坏既有部署；需要额外节流时可再设 >0。
+POST_CALL_SLEEP = _f("POST_CALL_SLEEP", 0)
 BATCH_DAY_SLEEP = _f("BATCH_DAY_SLEEP", 2)      # 批量任务每天之间的停顿
 SCHEDULE_TIME = _s("SCHEDULE_TIME", "01:00")    # 每日定时执行时间
+
+# ---- QA 聚类分批：按 token 预算切批，避免单次请求打穿 TPM ----
+# qa_cluster 模板约 1.5k tokens；单批输入上限 20000 + 输出预留 4096 ≈ 24k tokens，
+# 在 90000/分钟 的有效配额下约 3 批/分钟。行数上限只是兜底，实际由 token 决定。
+QA_MAX_INPUT_TOKENS = _i("QA_MAX_INPUT_TOKENS", 20000)
+QA_OUTPUT_TOKEN_RESERVE = _i("QA_OUTPUT_TOKEN_RESERVE", 4096)
+QA_CHUNK_MAX_ROWS = _i("QA_CHUNK_MAX_ROWS", 400)
 
 # ================= 每日批次：就绪探测 / 当日重试 =================
 # 上游库可能「还没准备好」（返回空）或「正在补写」（只拿到不完整快照）。

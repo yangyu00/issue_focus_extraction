@@ -16,18 +16,27 @@ import json_repair
 import pandas as pd
 
 from xiaoxin_work_order.common import format_issue_ids
-from xiaoxin_work_order.config import DATA_DIR, QA_LLM_MODEL
+from xiaoxin_work_order.config import (
+    DATA_DIR,
+    QA_CHUNK_MAX_ROWS,
+    QA_LLM_MODEL,
+    QA_MAX_INPUT_TOKENS,
+    QA_OUTPUT_TOKEN_RESERVE,
+)
 from xiaoxin_work_order.db import (
     NON_VENDOR_TABLE,
     query_gbase_by_task_oids,
     read_non_vendor,
     save_qa_knowledge,
 )
-from xiaoxin_work_order.llm.client import chat, extract_json_block
+from xiaoxin_work_order.llm.client import chat, estimate_tokens, extract_json_block
 from xiaoxin_work_order.llm.prompt_loader import load_prompt
 from xiaoxin_work_order.logging_setup import logger
 
-CHUNK_SIZE = 400  # 单个 symptom 每批送模型的记录数
+# 兼容旧名：实际分批由 QA_MAX_INPUT_TOKENS 决定，行数只做兜底上限。
+# 400 行工单原文按 100 字/行估算约 40k tokens，单次就会打穿 100000 TPM 的一半以上，
+# 因此必须按 token 切批而不是按行数切批。
+CHUNK_SIZE = QA_CHUNK_MAX_ROWS
 
 # 模型在「分公司没有任何操作」时固定输出的 JSON 字面量（见 prompts/branch_actions.txt）。
 # 提为具名常量，避免过滤条件里散落一整串与模型格式逐字绑定的字符串。
@@ -64,8 +73,31 @@ def convert_actions(json_str) -> str:
 def call_qa_model(model_input_str: str) -> str:
     """直连大模型生成 QA 聚类，返回可解析的 JSON 字符串。"""
     prompt = load_prompt("qa_cluster", input=model_input_str)
-    raw = chat(prompt, model=QA_LLM_MODEL)
+    # 聚类输出是完整 JSON，比 8 字段提取的短标签大得多，单独放大输出预留。
+    raw = chat(prompt, model=QA_LLM_MODEL, output_reserve=QA_OUTPUT_TOKEN_RESERVE)
     return extract_json_block(raw)
+
+
+def split_lines_by_tokens(lines, max_input_tokens=None, max_rows=None):
+    """按「模板 + 数据行」的估算 token 切批，返回 [[行, ...], ...]。
+
+    单行本身就超预算时仍单独成批（不丢数据）；客户端的 TPM 窗口会自动把它
+    排到窗口清空之后再发，不会死等也不会超限。
+    """
+    budget = QA_MAX_INPUT_TOKENS if max_input_tokens is None else max_input_tokens
+    rows = CHUNK_SIZE if max_rows is None else max_rows
+    base = estimate_tokens(load_prompt("qa_cluster", input=""))
+    batches, cur, cur_tokens = [], [], 0
+    for line in lines:
+        cost = estimate_tokens(line + "\n")
+        if cur and (base + cur_tokens + cost > budget or len(cur) >= rows):
+            batches.append(cur)
+            cur, cur_tokens = [], 0
+        cur.append(line)
+        cur_tokens += cost
+    if cur:
+        batches.append(cur)
+    return batches
 
 
 def process_group(symptom, group) -> GroupResult:
@@ -92,19 +124,23 @@ def process_group(symptom, group) -> GroupResult:
     except Exception as e:
         logger.error(f"symptom='{symptom}' GBase 查询失败: {e}", exc_info=True)
 
-    # 分批聚类
+    # 按 token 预算分批聚类：原来按 400 行硬切，单次请求可能吃掉大半个 TPM 配额
     try:
-        for start_idx in range(0, total_records, CHUNK_SIZE):
-            chunk = group.iloc[start_idx:start_idx + CHUNK_SIZE]
-            batch_num = (start_idx // CHUNK_SIZE) + 1
-            lines = [
-                f"{row['task_oid']}: {row['symptom']} :: {row['symptom_detail']} :: "
-                f"{row['cause']} :: {row['formatted_actions']}"
-                for _, row in chunk.iterrows()
-            ]
-            model_input_str = "\n".join(lines)
+        lines = [
+            f"{row['task_oid']}: {row['symptom']} :: {row['symptom_detail']} :: "
+            f"{row['cause']} :: {row['formatted_actions']}"
+            for _, row in group.iterrows()
+        ]
+        batches = split_lines_by_tokens(lines)
+        logger.info(
+            f"symptom='{symptom}' 共 {total_records} 条，按 {QA_MAX_INPUT_TOKENS} tokens/批 "
+            f"切为 {len(batches)} 批（每批行数上限 {CHUNK_SIZE}）"
+        )
+        for batch_num, batch_lines in enumerate(batches, 1):
+            model_input_str = "\n".join(batch_lines)
             logger.info(
-                f"提交 symptom='{symptom}' 批次 {batch_num}，{len(chunk)} 条 (总 {total_records} 条)"
+                f"提交 symptom='{symptom}' 批次 {batch_num}/{len(batches)}，"
+                f"{len(batch_lines)} 条 (总 {total_records} 条)"
             )
             result = ""
             try:
