@@ -14,4 +14,3 @@
 
 ## 输入：
 {{query}}
-/no_think
